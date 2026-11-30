@@ -3,8 +3,10 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var connection = Connection()
     @StateObject private var audioEngine = AudioEngine()
+    @StateObject private var backend = BackendManager()
     @State private var isConversationRunning = false
     @State private var showModelPicker = false
+    @State private var isStartingBackend = false
 
     // Conversation state derived from the backend status.
     private var loadStatus: String { connection.status?.status ?? "idle" }
@@ -21,11 +23,40 @@ struct ContentView: View {
             .padding(.horizontal, 24)
             .padding(.vertical, 20)
         }
-        .onAppear(perform: connection.refreshModels)
+        .onAppear(perform: startApp)
         .onDisappear(perform: stopConversation)
         .sheet(isPresented: $showModelPicker) {
             ModelPickerView(models: connection.models, selection: $connection.selectedModelId)
                 .frame(width: 420, height: 360)
+        }
+    }
+
+    // MARK: - App startup
+
+    private func startApp() {
+        isStartingBackend = true
+        if backend.checkIfRunning() {
+            isStartingBackend = false
+            connection.refreshModels()
+        } else {
+            backend.launchBackend()
+            // Poll until backend is ready (up to 30s)
+            Task {
+                for _ in 0..<30 {
+                    try? await Task.sleep(for: .seconds(1))
+                    if self.backend.checkIfRunning() {
+                        self.isStartingBackend = false
+                        self.connection.refreshModels()
+                        return
+                    } else if !self.backend.isRunning {
+                        self.isStartingBackend = false
+                        self.connection.error = "Failed to start backend. See console for details."
+                        return
+                    }
+                }
+                self.isStartingBackend = false
+                self.connection.error = "Backend did not start in time."
+            }
         }
     }
 
@@ -70,13 +101,28 @@ struct ContentView: View {
 
     private func conversationArea() -> some View {
         VStack(spacing: 20) {
-            if !modelReady {
+            if isStartingBackend {
+                startupIndicator()
+            } else if !modelReady {
                 onboardingView()
             } else {
                 liveConversationView()
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func startupIndicator() -> some View {
+        VStack(spacing: 16) {
+            OrbView(active: true)
+                .frame(height: 140)
+            Text("Starting local inference engine…")
+                .font(.subheadline)
+                .foregroundStyle(Color(white: 0.7))
+            ProgressView()
+                .tint(.purple)
+                .controlSize(.large)
+        }
     }
 
     private func onboardingView() -> some View {

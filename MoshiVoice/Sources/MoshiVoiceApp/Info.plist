@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleAppName</key>
+    <string>MoshiVoice</string>
+    <key>CFBundleDisplayName</key>
+    <string>MoshiVoice</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.michaelbeck.MoshiVoice</string>
+    <key>CFBundleName</key>
+    <string>MoshiVoice</string>
+    <key>CFBundleVersion</key>
+    <string>1.0.0</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleExecutable</key>
+    <string>MoshiVoiceApp</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>LSRequiresIPAVenture</key>
+    <false/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>MoshiVoice needs microphone access to capture your voice for the conversation.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>MoshiVoice uses Apple Events to communicate with the local inference backend.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSExceptionAllowsInsecureHTTPLoads</key>
+        <true/>
+    </dict>
+    <key>TLSMinVersion</key>
+    <string>1.2</string>
+</dict>
+</plist>
