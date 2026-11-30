@@ -40,7 +40,20 @@ MoshiVoice/
 
 ## Quick Start
 
-### 1. Set up the Python backend
+### Option A: Build & Install as a Mac App (recommended)
+
+```bash
+cd ~/Documents/MoshiVoice
+./scripts/build_app.sh
+```
+
+This produces:
+- `build/MoshiVoice.app` — double-click to run, drag to Applications
+- `build/MoshiVoice-1.0.dmg` — installable disk image (drag to Applications)
+
+The app **auto-launches the Python backend** on startup — no manual steps needed.
+
+### Option B: Run from Development (Xcode / CLI)
 
 ```bash
 cd ~/Documents/MoshiVoice
@@ -51,27 +64,16 @@ source .venv/bin/activate
 pip install moshi-mlx==0.3.0 rustymimi==0.4.1 huggingface_hub fastapi uvicorn
 
 # Start the backend (downloads model on first use)
-python -m backend.server --host 127.0.0.1 --port 8998
-```
+python -m backend.server --host 127.0.0.1 --port 8998 &
 
-### 2. Build & run the Swift app
-
-Open the `MoshiVoice/` folder in Xcode:
-
-```bash
-open MoshiVoice/Package.swift
-```
-
-Or build from command line:
-
-```bash
+# Build and run the Swift app
 cd MoshiVoice && swift build --configuration release
 ./build/Release/MoshiVoiceApp
 ```
 
-> **Note:** The app expects the Python backend to be running on `127.0.0.1:8998`. Start it before launching the app, or the model list will show a loading spinner until the backend is reachable.
+> **Note:** In dev mode, start the backend before launching the app (or use Option A which handles this automatically).
 
-### 3. Use the app
+## Using the App
 
 1. Click **"Select a model"** in the top bar
 2. Pick a model (e.g., "MoshiKo Q4 — Fast")
