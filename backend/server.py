@@ -149,17 +149,7 @@ class ModelManager:
             self.message = f"Downloading {m['label']}"
             self.progress = 0.0
 
-        def cb(p):
-            try:
-                total = getattr(p, "total_size", None) or p.get("total_size")
-                downloaded = getattr(p, "downloaded", None) or p.get("downloaded")
-                if total and total > 0:
-                    with self._lock:
-                        self.progress = min(1.0, float(downloaded) / float(total))
-            except Exception:
-                pass
-
-        huggingface_hub.snapshot_download(repo_id=m["hf_repo"], progress_bar=cb)
+        huggingface_hub.snapshot_download(repo_id=m["hf_repo"])
 
     def load(self, model_id: str):
         m = get_model(model_id)
