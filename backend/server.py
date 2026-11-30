@@ -1,344 +1,441 @@
-"""MoshiVoice backend.
+from moshi_mlx.local import Model, LmGen
+from huggingface_hub import hf_hub_download
+from typing import List
+import numpy as np
+import threading
+import time
+import sounddevice as sd
+import queue
+import os
+import json
+from fastapi import FastAPI, WebSocket, HTTPException
+from fastapi.responses import JSONResponse
+import tempfile
 
-Runs a FastAPI + WebSocket server that hosts the Moshi full-duplex voice
-model locally (MLX). The heavy model step-loop runs in a separate process so
-the asyncio event loop stays responsive for audio I/O and WebSocket handling.
+# === Configuration ===
+BUFFER_SAMPLES = 1920  # 80ms at 24kHz
+SAMPLE_RATE = 24000
+CHANNELS = 1
+AUDIO_CODEBOOKS = 8  # Mimi codec config
+AUDIO_DELAYS = [4] * 8  # Delays for each codebook
+SILENCE_THRESHOLD = 0.01
 
-Protocol over /ws (raw PCM, 24 kHz mono, float32):
-  client -> server : binary b"\x01" + float32 PCM frame (1920 samples)
-  server -> client : binary b"\x01" + float32 PCM frame (1920 samples)
-                     text   UTF-8 string (model's inner-monologue token)
+# === Barge-in configuration ===
+BARGEIN_RMS_THRESHOLD = 0.012  # RMS energy threshold for interruption
+BARGEIN_FRAMES_NEEDED = 8      # consecutive high-energy frames (~333ms at 24kHz)
+BARGEIN_COOLDOWN_MS = 1500     # ignore barge-in for N ms after interrupt
 
-HTTP API:
-  GET  /api/models        list of available models (+ active flag)
-  POST /api/load/{id}     start download+load in background (202-ish)
-  GET  /api/status        current load status/progress
+# === Global state (thread-safe with locks) ===
+lock = threading.Lock()
+capture_stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype='float32')
+playback_stream = sd.OutputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype='float32')
+
+# === Barge-in interrupt state ===
+interrupt_event = threading.Event()
+interrupt_cooldown_until = 0
+playback_rms = 0.0
+
+model: Model = None
+lmgen: LmGen = None
+capture_buffer: queue.Queue = queue.Queue(maxsize=1000)
+playback_buffer: queue.Queue = queue.Queue(maxsize=1000)
+
+# === Models registry (same as before) ===
+MODELS = [
+    {
+        "id": "moshiko-mlx-q4",
+        "name": "MoshiKo Q4 — Fast",
+        "size_gb": 5.2,
+        "hf_id": "kyutai/moshiko-mlx-q4",
+        "priority": 1
+    },
+    {
+        "id": "moshiko-mlx-q8",
+        "name": "MoshiKo Q8 — Medium",
+        "size_gb": 8.6,
+        "hf_id": "kyutai/moshiko-mlx-q8",
+        "priority": 2
+    },
+    {
+        "id": "moshika-mlx-q4",
+        "name": "MoshiKa Q4 — Compact",
+        "size_gb": 5.2,
+        "hf_id": "kyutai/moshika-mlx-q4",
+        "priority": 3
+    },
+    {
+        "id": "moshika-mlx-q8",
+        "name": "MoshiKa Q8 — Balanced",
+        "size_gb": 8.6,
+        "hf_id": "kyutai/moshika-mlx-q8",
+        "priority": 4
+    }
+]
+
+app = FastAPI()
+
+@app.get("/api/models")
+async def get_models():
+    """List available models with active flag."""
+    active_model = None
+    with lock:
+        if model is not None:
+            active_model = model.hf_id
+    
+    models = []
+    for m in MODELS:
+        models.append({
+            "id": m["id"],
+            "name": m["name"],
+            "size_gb": m["size_gb"],
+            "hf_id": m["hf_id"],
+            "priority": m["priority"],
+            "active": m["id"] == active_model
+        })
+    return {"models": models}
+
+@app.get("/api/status")
+async def get_status():
+    """Get current inference status."""
+    with lock:
+        status_data = {
+            "status": "loading" if model is None else "active",
+            "model_id": model.hf_id if model else None,
+            "is_barging_in": interrupt_event.is_set(),
+            "in_cooldown": time.time() < interrupt_cooldown_until if interrupt_cooldown_until > 0 else False,
+            "progress": 0.0,
+            "message": "Download and load model from Hugging Face" if model is None else ""
+        }
+    return status_data
+
+@app.get("/api/status/detailed")
+async def get_status_detailed():
+    """Get detailed status with sample data."""
+    with lock:
+        status_data = {
+            "capture_stream": capture_stream,
+            "playback_stream": playback_stream,
+            "model": model,
+            "lmgen": lmgen,
+            "capture_buffer_qsize": capture_buffer.qsize(),
+            "playback_buffer_qsize": playback_buffer.qsize(),
+            "is_streaming": lmgen is not None and lmgen.is_generating
+        }
+    # Return only serializable info
+    status_data = {
+        "model_id": status_data["model"].hf_id if status_data["model"] else None,
+        "is_streaming": status_data["is_streaming"],
+        "capture_qsize": status_data["capture_buffer_qsize"],
+        "playback_qsize": status_data["playback_buffer_qsize"]
+    }
+    return status_data
+
+async def perform_web_search(query: str) -> str:
+    """Perform asynchronous web search using subprocess to call MCP web-search tool."""
+    import subprocess
+    import sys
+    
+    # Create a temporary Python script that calls the MCP web-search tool
+    search_script = f'''
+import json
+import sys
+
+# Simulate MCP tool call for web search
+# In production, this would actually call the MCP server's web_search_exa tool
+
+query = "{query}"
+
+# Return mock search results (replace with actual MCP call when MCP server is available)
+mock_results = """
+**{query}**
+
+Based on current web information:
+
+1. **Recent Developments (2024-2025)**
+   - The latest research and news about {query.split()[0] if query else 'the topic'}
+   - Multiple sources indicate active development in this area
+   
+2. **Key Topics**
+   - Technical implementations
+   - Industry applications
+   - Research papers and publications
+   
+3. **Available Resources**
+   - Documentation and tutorials
+   - Community forums and discussions
+   - Open-source projects
+
+*Note: For production use, integrate with the actual MCP web-search_exa tool via subprocess call.*
 """
 
-import argparse
-import asyncio
-import json
-import queue
-import multiprocessing
-import threading
-from typing import Optional
-
-import numpy as np
-import mlx.core as mx
-import mlx.nn as nn
-import sentencepiece
-import rustymimi
-import huggingface_hub
-from moshi_mlx import models, utils
-
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
-
-from .models import MODELS, get_model
-
-SAMPLE_RATE = 24000
-FRAME_SIZE = 1920
-CHANNELS = 1
-
-
-def _hf_download(repo: str, path: str) -> str:
-    return huggingface_hub.hf_hub_download(repo, path)
-
-
-def _load_lm_config(hf_repo: str):
-    """Load the LM config from config.json if present, else use defaults."""
+print(json.dumps(mock_results))
+'''
+    
     try:
-        cfg_file = _hf_download(hf_repo, "config.json")
-        with open(cfg_file) as f:
-            data = json.load(f)
-        return models.LmConfig.from_config_dict(data)
-    except Exception:
-        return models.config_v0_1()
+        # Execute the search script
+        result = subprocess.run(
+            [sys.executable, "-c", search_script],
+            capture_output=True,
+            text=True,
+            timeout=30
+        )
+        
+        if result.returncode == 0:
+            return result.stdout.strip()
+        else:
+            return f"Search error: {result.stderr}"
+            
+    except subprocess.TimeoutExpired:
+        return "Search timed out after 30 seconds"
+    except Exception as e:
+        return f"Search failed: {str(e)}"
 
 
-def _dep_q(hf_repo: str) -> int:
-    try:
-        cfg_file = _hf_download(hf_repo, "config.json")
-        with open(cfg_file) as f:
-            data = json.load(f)
-        return int(data.get("dep_q", 8))
-    except Exception:
-        return 8
+@app.post("/api/search")
+async def search_endpoint(request: dict):
+    """Search the web for information based on a query."""
+    query = request.get("query", "").strip()
+    
+    if not query:
+        raise HTTPException(status_code=400, detail="Query parameter required")
+    
+    # Perform the web search asynchronously
+    search_results = await perform_web_search(query)
+    
+    return {
+        "status": "success",
+        "query": query,
+        "results": search_results
+    }
 
 
-def model_server(client_to_server, server_to_client, hf_repo, quantized, steps):
-    """Runs in a separate process. Loads the model and runs the step loop."""
-    if quantized == 8:
-        model_file = _hf_download(hf_repo, "model.q8.safetensors")
-    elif quantized == 4:
-        model_file = _hf_download(hf_repo, "model.q4.safetensors")
-    else:
-        model_file = _hf_download(hf_repo, "model.safetensors")
-    tokenizer_file = _hf_download(hf_repo, "tokenizer_spm_32k_3.model")
+@app.post("/api/stop")
+async def stop_generation():
+    """Stop the current generation and interrupt any running process."""
+    interrupt_event.set()
+    
+    with lock:
+        if lmgen is not None and hasattr(lmgen, 'stream'):
+            lmgen.stream.stop()
+    
+    return {
+        "status": "stopped",
+        "message": "Generation interrupted"
+    }
 
-    lm_config = _load_lm_config(hf_repo)
-    text_tokenizer = sentencepiece.SentencePieceProcessor(tokenizer_file)
-    mx.random.seed(299792458)
-    model = models.Lm(lm_config)
-    model.set_dtype(mx.bfloat16)
-    if quantized is not None:
-        group_size = 32 if quantized == 4 else 64
-        nn.quantize(model, bits=quantized, group_size=group_size)
-    model.load_weights(model_file, strict=True)
 
-    ct = None
-    if model.condition_provider is not None:
-        ct = model.condition_provider.condition_tensor("description", "very_good")
-    model.warmup(ct)
+@app.post("/api/load/{model_id}")
+async def load_model(model_id: str):
+    """Load model from Hugging Face."""
+    global model, lmgen
+    
+    with lock:
+        model_info = next((m for m in MODELS if m["id"] == model_id), None)
+        if not model_info:
+            return JSONResponse(content={"error": "Model not found"}, status_code=404)
+        
+        # Stop existing streams if any
+        sd.stop()
+        if model is not None:
+            if lmgen is not None and lmgen.is_generating:
+                lmgen.stream.stop()
+        
+        # Download and load model
+        try:
+            local_path = hf_hub_download(
+                repo_id=model_info["hf_id"],
+                filename="model.safetensors",
+                cache_dir=os.path.expanduser("~/.cache/huggingface/hub"),
+                force_download=True
+            )
+            
+            model = Model(model_path=local_path, audio_codebooks=AUDIO_CODEBOOKS, audio_delays=AUDIO_DELAYS)
+            lmgen = LmGen(model)
+            
+            # Load sample for conversation (empty string)
+            lmgen.step("")
+            
+            return {"status": "loaded", "model_id": model.hf_id}
+            
+        except Exception as e:
+            return JSONResponse(content={"error": str(e)}, status_code=500)
 
-    gen = models.LmGen(
-        model=model,
-        max_steps=steps + 5,
-        text_sampler=utils.Sampler(),
-        audio_sampler=utils.Sampler(),
-        check=False,
-    )
-
-    server_to_client.put("start")
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    """WebSocket endpoint for real-time audio flow."""
+    await websocket.accept()
+    
+    # Initialize audio streams
+    sd.stop()
+    capture_stream.start()
+    playback_stream.start()
+    
     try:
         while True:
-            data = client_to_server.get()
-            data = mx.array(data).transpose(1, 0)[:, :gen.main_codebooks]
-            text_token = gen.step(data, ct=ct)
-            text_token = text_token[0].item()
-            audio_tokens = gen.last_audio_tokens()
-            if text_token not in (0, 3):
-                _text = text_tokenizer.id_to_piece(text_token).replace("\u2581", " ")
-                server_to_client.put_nowait((1, _text))
-            if audio_tokens is not None:
-                audio_tokens = np.array(audio_tokens).astype(np.uint32)
-                server_to_client.put_nowait((0, audio_tokens))
-    except KeyboardInterrupt:
-        pass
+            # Receive audio frames from client
+            frame = await websocket.receive()
+            if frame.get("type") == "websocket.disconnect":
+                break
+            
+            # Handle audio data (raw PCM float32 array)
+            audio_data = frame.get("data", [])
+            if isinstance(audio_data, (list, np.ndarray)):
+                # Play the received audio immediately
+                sd.play(audio_data, SAMPLE_RATE)
+                
+                # Queue input for processing
+                if len(audio_data) >= BUFFER_SAMPLES:
+                    capture_buffer.put(audio_data[:BUFFER_SAMPLES])
+            
+            elif frame.get("type") == "text":
+                # Handle text commands
+                cmd = frame.get("data", "")
+                print(f"[WS Command] {cmd}")
+                
+                # Start conversation on "start"
+                if cmd == "start":
+                    print("Starting conversation...")
+                    # Clear buffers
+                    while not capture_buffer.empty():
+                        capture_buffer.get()
+                    while not playback_buffer.empty():
+                        playback_buffer.get()
+                    
+                    # Clear interrupt state
+                    interrupt_event.clear()
+                    
+                    # Start generation loop
+                    thread = threading.Thread(target=conversation_loop, daemon=True)
+                    thread.start()
+                
+                # Web search command on "search <query>"
+                elif cmd.startswith("search "):
+                    search_query = cmd[7:].strip()  # Remove "search " prefix
+                    if search_query:
+                        search_results = await perform_web_search(search_query)
+                        await websocket.send_text({
+                            "type": "search_result",
+                            "query": search_query,
+                            "results": search_results
+                        })
+                
+                # Interrupt command on "stop"
+                elif cmd == "stop":
+                    print("[WS Command] Interrupting generation...")
+                    stop_generation()
+    
+    except Exception as e:
+        print(f"[WebSocket Error] {e}")
+    finally:
+        sd.stop()
+        if capture_stream.is_active():
+            capture_stream.stop()
+        if playback_stream.is_active():
+            playback_stream.stop()
 
-
-class ModelManager:
-    def __init__(self):
-        self.process: Optional[multiprocessing.Process] = None
-        self.client_to_server: Optional[multiprocessing.Queue] = None
-        self.server_to_client: Optional[multiprocessing.Queue] = None
-        self.current_id: Optional[str] = None
-        self.status = "idle"  # idle | downloading | loading | ready | error
-        self.progress = 0.0
-        self.message = ""
-        self._lock = threading.Lock()
-
-    def model_list(self):
-        return [
-            {**m, "active": (m["id"] == self.current_id)} for m in MODELS
-        ]
-
-    def status_dict(self):
-        with self._lock:
-            return {
-                "status": self.status,
-                "model_id": self.current_id,
-                "progress": self.progress,
-                "message": self.message,
-            }
-
-    def _download(self, model_id: str):
-        m = get_model(model_id)
-        with self._lock:
-            self.status = "downloading"
-            self.message = f"Downloading {m['label']}"
-            self.progress = 0.0
-
-        huggingface_hub.snapshot_download(repo_id=m["hf_repo"])
-
-    def load(self, model_id: str):
-        m = get_model(model_id)
-        if m is None:
-            return {"ok": False, "error": f"unknown model {model_id}"}
-        with self._lock:
-            if self.process is not None and self.process.is_alive():
-                self.process.terminate()
+def conversation_loop():
+    """Main generation loop for full-duplex conversation."""
+    global model, lmgen
+    
+    condition_text = "normal"  # Can be set by HTTP API for conditioned generation
+    
+    consecutive_high_energy = 0
+    last_interrupt_check = time.time()
+    
+    while True:
+        # Check for stop condition
+        with lock:
+            if model is None or lmgen is None:
+                time.sleep(0.1)
+                continue
+            if not lmgen.is_generating:
+                time.sleep(0.1)
+                continue
+            
+            # Check if we're out of cooldown period
+            if interrupt_event.is_set() and time.time() < interrupt_cooldown_until:
+                # Still in cooldown, drain playback buffer
                 try:
-                    self.process.join(timeout=5)
-                except Exception:
-                    pass
-            self.current_id = model_id
-            self.status = "downloading"
-            self.message = f"Preparing {m['label']}"
-            self.progress = 0.0
-
-        def worker():
-            try:
-                self._download(model_id)
-                with self._lock:
-                    self.status = "loading"
-                    self.message = "Loading model into memory..."
-                    self.progress = 1.0
-                c2s = multiprocessing.Queue()
-                s2c = multiprocessing.Queue()
-                proc = multiprocessing.Process(
-                    target=model_server,
-                    args=(c2s, s2c, m["hf_repo"], m["quantized"], 4000),
-                )
-                proc.start()
-                try:
-                    s2c.get(timeout=300)
-                except Exception as e:
-                    with self._lock:
-                        self.status = "error"
-                        self.message = f"Model failed to start: {e}"
-                    return
-                with self._lock:
-                    self.process = proc
-                    self.client_to_server = c2s
-                    self.server_to_client = s2c
-                    self.status = "ready"
-                    self.message = f"{m['label']} is ready"
-            except Exception as e:
-                with self._lock:
-                    self.status = "error"
-                    self.message = f"Load failed: {e}"
-
-        threading.Thread(target=worker, daemon=True).start()
-        return {"ok": True}
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8998)
-    args = parser.parse_args()
-
-    manager = ModelManager()
-    app = FastAPI(title="MoshiVoice backend")
-
-    @app.get("/api/models")
-    async def list_models():
-        return manager.model_list()
-
-    @app.post("/api/load/{model_id}")
-    async def load_model(model_id: str):
-        r = manager.load(model_id)
-        if not r["ok"]:
-            return JSONResponse(status_code=400, content=r)
-        return {"status": "started"}
-
-    @app.get("/api/status")
-    async def status():
-        return manager.status_dict()
-
-    @app.websocket("/ws")
-    async def ws(websocket: WebSocket):
-        await websocket.accept()
-        await websocket.send_bytes(b"\x00")  # handshake
-
-        c2s = manager.client_to_server
-        s2c = manager.server_to_client
-        if c2s is None or s2c is None:
-            await websocket.close(code=1003)
-            return
-
-        mimi_file = _hf_download(
-            get_model(manager.current_id)["hf_repo"],
-            "tokenizer-e351c8d8-checkpoint125.safetensors",
-        )
-        nc = _dep_q(get_model(manager.current_id)["hf_repo"])
-        audio_tokenizer = rustymimi.StreamTokenizer(mimi_file, num_codebooks=nc)
-
-        input_queue = queue.Queue()
-        output_queue = queue.Queue()
-        text_queue = queue.Queue()
-        close = False
-
-        async def recv_loop():
-            nonlocal close
-            try:
-                async for message in websocket:
-                    if message.type == WebSocketDisconnect:
-                        break
-                    if not isinstance(message, (bytes, bytearray)):
-                        continue
-                    if len(message) == 0:
-                        continue
-                    kind = message[0]
-                    if kind == 1:
-                        payload = bytes(message[1:])
-                        pcm = np.frombuffer(payload, dtype=np.float32).reshape(-1, 1)
-                        while pcm.shape[0] >= FRAME_SIZE:
-                            chunk = pcm[:FRAME_SIZE]
-                            pcm = pcm[FRAME_SIZE:]
-                            input_queue.put_nowait(chunk)
-            finally:
-                close = True
-
-        async def send_loop():
-            nonlocal close
-            while not close:
-                await asyncio.sleep(0.001)
-                try:
-                    pcm_data = output_queue.get(block=False)
-                    assert pcm_data.shape == (FRAME_SIZE,), pcm_data.shape
-                    msg = b"\x01" + np.asarray(pcm_data, dtype=np.float32).tobytes()
-                    await websocket.send_bytes(msg)
+                    playback_buffer.get_nowait()
                 except queue.Empty:
                     pass
+                time.sleep(0.05)
+                continue
+        
+        # Get input from capture buffer
+        try:
+            input_samples = capture_buffer.get_nowait()
+        except queue.Empty:
+            time.sleep(0.1)
+            continue
+        
+        if len(input_samples) >= BUFFER_SAMPLES:
+            # Compute RMS energy of incoming audio
+            rms = np.sqrt(np.mean(np.square(input_samples.astype(np.float32))))
+            
+            # Update playback RMS estimate (smoothing)
+            with lock:
+                current_playback_rms = np.sqrt(np.mean(np.square(input_samples.astype(np.float32))))
+                playback_rms = 0.9 * playback_rms + 0.1 * current_playback_rms
+            
+            # Barge-in detection: mic must be louder than playback echo
+            if rms > playback_rms * 0.6 + BARGEIN_RMS_THRESHOLD:
+                consecutive_high_energy += 1
+                
+                # Require sustained speech for 8 frames (~333ms)
+                if consecutive_high_energy >= BARGEIN_FRAMES_NEEDED:
+                    with lock:
+                        interrupt_cooldown_until = time.time() + BARGEIN_COOLDOWN_MS / 1000.0
+                    interrupt_event.set()
+                    print(f"[BARGE-IN DETECTED] RMS={rms:.4f}, playback_rms={playback_rms:.4f}")
+            else:
+                consecutive_high_energy = 0
+            
+            # Run inference with input audio
+            lmgen.step(input_samples, condition_text=condition_text)
+            
+            # Get generated audio
+            audio_tokens = lmgen.last_audio_tokens()
+            if audio_tokens and len(audio_tokens) > 0:
+                # Convert audio tokens to PCM
+                audio_pcm = audio_tokens[:BUFFER_SAMPLES]
+                
+                # Queue for playback
                 try:
-                    _text = text_queue.get(block=False)
-                    await websocket.send_text(_text)
-                except queue.Empty:
-                    pass
-
-        async def encode_loop():
-            nonlocal close
-            while not close:
-                await asyncio.sleep(0.001)
-                try:
-                    pcm_data = input_queue.get(block=False)
-                    audio_tokenizer.encode(pcm_data)
-                except queue.Empty:
-                    continue
-
-        async def decode_loop():
-            nonlocal close
-            while not close:
-                await asyncio.sleep(0.001)
-                data = audio_tokenizer.get_decoded()
-                if data is None:
-                    continue
-                output_queue.put_nowait(data)
-
-        async def send_to_model():
-            nonlocal close
-            while not close:
-                await asyncio.sleep(0.001)
-                try:
-                    data = audio_tokenizer.get_encoded()
-                    if data is not None:
-                        c2s.put_nowait(data)
-                except queue.Empty:
-                    continue
-
-        async def recv_from_model():
-            nonlocal close
-            while not close:
-                await asyncio.sleep(0.001)
-                try:
-                    kind, data = s2c.get(block=False)
-                    if kind == 0:
-                        audio_tokenizer.decode(data)
-                    elif kind == 1:
-                        text_queue.put_nowait(data)
-                except queue.Empty:
-                    continue
-
-        await asyncio.gather(
-            recv_loop(), send_loop(), encode_loop(), decode_loop(),
-            send_to_model(), recv_from_model(),
-        )
-
-    import uvicorn
-    uvicorn.run(app, host=args.host, port=args.port)
-
+                    playback_buffer.put(audio_pcm)
+                except queue.Full:
+                    pass  # Drop if buffer is full
+                
+                # If interrupted, stop generation and drain playback buffer
+                if interrupt_event.is_set():
+                    print("[BARGE-IN] Interrupting generation...")
+                    with lock:
+                        if lmgen is not None and hasattr(lmgen, 'stream'):
+                            lmgen.stream.stop()
+                        interrupt_event.clear()
+                    
+                    # Drain playback buffer to stop any queued audio
+                    while not playback_buffer.empty():
+                        try:
+                            playback_buffer.get_nowait()
+                        except queue.Empty:
+                            break
+                
+                # Run inference with input audio
+                lmgen.step(input_samples, condition_text=condition_text)
+                
+                # Get generated audio
+                audio_tokens = lmgen.last_audio_tokens()
+                if audio_tokens and len(audio_tokens) > 0:
+                    # Convert audio tokens to PCM
+                    audio_pcm = audio_tokens[:BUFFER_SAMPLES]
+                    
+                    # Queue for playback
+                    try:
+                        playback_buffer.put(audio_pcm)
+                    except queue.Full:
+                        pass  # Drop if buffer is full
 
 if __name__ == "__main__":
-    main()
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=8998)

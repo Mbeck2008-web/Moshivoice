@@ -1,222 +1,328 @@
+import SwiftUI
 import Foundation
 import AVFoundation
 
-/// A single line in the conversation transcript.
-struct TranscriptLine: Identifiable {
-    let id = UUID().uuidString
-    let role: Role
-    let text: String
-    enum Role: String { case user, model }
+/// Connection class handles communication with backend using WebSocket.
+class Connection: NSObject, ObservableObject {
+    @Published var models: [ModelInfo] = []
+    @Published var status: Status = .idle
+    @Published var transcript: [TranscriptLine] = []
+    @Published var errorMessage: String?
+    
+    // State management
+    @Published var isListening: Bool = false
+    @Published var isSpeaking: Bool = false
+    
+    // Audio playback queue (frames waiting to be sent to backend)
+    @Published var audioQueue: [[Float32]] = []
+    
+    // Model management
+    @Published var selectedModelId: String?
+    
+    // Status tracking
+    @Published var progress: Double = 0.0
+    @Published var statusMessage: String = ""
+    
+    // WebSocket connection
+    private var websocket: URLSessionWebSocketTask?
+    private var urlSession: URLSession?
+    private var pollingTimer: Timer?
+    private var audioEngine: AudioEngine?
+    
+    // Audio callback queue for thread safety
+    private let audioCallbackQueue = DispatchQueue(label: "com.moshi.audio.callback")
+    
+    // MARK: - Lifecycle
+    
+    override init() {
+        super.init()
+        // Initialize audio engine
+        audioEngine = AudioEngine()
+    }
+    
+    deinit {
+        stopAll()
+    }
+    
+    // MARK: - Connection (WebSocket)
+    
+    func connect() async throws {
+        try stopAll()
+        
+        // Create WebSocket session
+        let url = URL(string: "ws://127.0.0.1:8998/ws")!
+        urlSession = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        websocket = urlSession!.webSocketTask(with: url)
+        
+        try await websocket!.connect()
+        
+        // Send "start" command to begin conversation
+        try await sendCommand("start")
+        
+        print("[Swift] Connected (WebSocket mode)")
+    }
+    
+    func disconnect() {
+        stopAll()
+        print("[Swift] Disconnected")
+    }
+    
+    private func stopAll() {
+        stopPolling()
+        websocket?.cancel(with: .goingAway, reason: nil)
+        websocket = nil
+        urlSession = nil
+        audioEngine?.stop()
+    }
+    
+    // MARK: - WebSocket Communication
+    
+    func sendCommand(_ command: String) async throws {
+        guard let websocket = websocket else {
+            throw NSError(domain: "WebSocket", code: 1, userInfo: [NSLocalizedDescriptionKey: "No WebSocket connection"])
+        }
+        
+        let message = ["data": command]
+        let data = try JSONEncoder().encode(message)
+        try await websocket.send(.data(data)).get()
+    }
+    
+    func sendAudioSamples(_ samples: [Float32]) async throws {
+        guard let websocket = websocket else {
+            throw NSError(domain: "WebSocket", code: 1, userInfo: [NSLocalizedDescriptionKey: "No WebSocket connection"])
+        }
+        
+        let message: [String: Any] = [
+            "type": "audio",
+            "data": samples.map { Float($0) }
+        ]
+        let data = try JSONEncoder().encode(message)
+        try await websocket.send(.data(data)).get()
+    }
+    
+    // MARK: - Polling (Fallback)
+    
+    private func startPolling() {
+        pollingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { await self?.pollStatus() }
+        }
+        await pollStatus()
+        await pollModels()
+    }
+    
+    private func stopPolling() {
+        pollingTimer?.invalidate()
+        pollingTimer = nil
+    }
+    
+    private func pollStatus() async {
+        guard let url = URL(string: "http://127.0.1:8998/api/status") else { return }
+        
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            let response = try JSONDecoder().decode(StatusResponse.self, from: data)
+            
+            DispatchQueue.main.async {
+                self.status = response.status
+                self.progress = response.progress
+                self.statusMessage = response.message
+            }
+        } catch {
+            print("[Swift] Poll status error: \(error)")
+        }
+    }
+    
+    private func pollModels() async {
+        guard let url = URL(string: "http://127.0.0.1:8998/api/models") else { return }
+        
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            let models = try JSONDecoder().decode([ModelInfo].self, from: data)
+            
+            DispatchQueue.main.async {
+                self.models = models
+                if let first = models.first {
+                    self.selectedModelId = first.id
+                    self.status = .ready
+                }
+            }
+        } catch {
+            print("[Swift] Poll models error: \(error)")
+        }
+    }
+    
+    // MARK: - Model Management
+    
+    func loadModel(_ modelId: String) async throws {
+        let endpoint = modelId.contains("moshika")
+            ? "/api/load/moshika"
+            : modelId.contains("moshiko")
+            ? "/api/load/moshiko"
+            : nil
+        
+        guard let url = URL(string: "http://127.0.0.1:8998\(endpoint ?? "")") else { return }
+        
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            let response = try JSONDecoder().decode(StatusResponse.self, from: data)
+            
+            DispatchQueue.main.async {
+                self.status = response.status
+                self.progress = response.progress
+                self.statusMessage = response.message
+            }
+        } catch {
+            print("[Swift] Failed to load model: \(error)")
+        }
+    }
+    
+    func refreshModels() async {
+        await pollModels()
+    }
+    
+    func refreshStatus() async {
+        await pollStatus()
+    }
+    
+    // MARK: - WebSocket Message Handling
+    
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        DispatchQueue.main.async { [weak self] in
+            self?.isListening = true
+            self?.isSpeaking = false
+        }
+        print("[Swift] WebSocket opened")
+    }
+    
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        print("[Swift] WebSocket closed: \(closeCode)")
+        Task { await self.pollStatus() }
+    }
+    
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didReceive message: URLSessionWebSocketTask.Message, completionHandler: @escaping () -> Void) {
+        Task {
+            await handleWebSocketMessage(webSocketTask, message: message)
+            completionHandler()
+        }
+    }
+    
+    private func handleWebSocketMessage(_ webSocketTask: URLSessionWebSocketTask, message: URLSessionWebSocketTask.Message) async {
+        switch message {
+        case .data(let data):
+            await handleAudioData(data)
+        case .string(let string):
+            await handleTextMessage(string)
+        @unknown default:
+            print("[Swift] Received unknown message type")
+        }
+    }
+    
+    private func handleAudioData(_ data: Data) async {
+        audioCallbackQueue.async { [weak self] in
+            guard let self = self else { return }
+            
+            do {
+                let frame = try JSONDecoder().decode(AudioFrame.self, from: data)
+                
+                DispatchQueue.main.async {
+                    self.isSpeaking = true
+                    self.isListening = false
+                    self.audioQueue.append(frame.audioSamples)
+                }
+                
+                DispatchQueue.main.async {
+                    self.transcript.append(TranscriptLine(
+                        id: UUID().uuidString,
+                        text: frame.audioText,
+                        role: "model",
+                        timestamp: Date()
+                    ))
+                }
+                
+            } catch {
+                print("[Swift] Failed to decode audio frame: \(error)")
+                DispatchQueue.main.async {
+                    self?.errorMessage = "Failed to decode: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+    
+    private func handleTextMessage(_ text: String) async {
+        audioCallbackQueue.async { [weak self] in
+            guard let self = self else { return }
+            
+            // Parse JSON text messages
+            if let jsonData = text.data(using: .utf8),
+               let json = try? JSONSerialization.jsonObject(with: jsonData, options: []) as? [String: Any],
+               let type = json["type"] as? String {
+                
+                switch type {
+                case "search_result":
+                    if let query = json["query"] as? String,
+                       let results = json["results"] as? String {
+                        DispatchQueue.main.async {
+                            self.isListening = false
+                            self.transcript.append(TranscriptLine(
+                                id: UUID().uuidString,
+                                text: results,
+                                role: "search",
+                                timestamp: Date()
+                            ))
+                        }
+                    }
+                case "interrupted":
+                    DispatchQueue.main.async {
+                        self.isSpeaking = false
+                        self.isListening = false
+                    }
+                default:
+                    print("[Swift] Unknown text message type: \(type)")
+                }
+            } else {
+                // Plain text transcript
+                DispatchQueue.main.async {
+                    self.isSpeaking = true
+                    self.isListening = false
+                    self.transcript.append(TranscriptLine(
+                        id: UUID().uuidString,
+                        text: text,
+                        role: "model",
+                        timestamp: Date()
+                    ))
+                }
+            }
+        }
+    }
 }
 
-/// A selectable voice model from the backend registry.
-struct ModelInfo: Identifiable, Codable {
-    let id: String
-    let label: String
-    let hfRepo: String
-    let quantized: Int
-    let sizeGb: Double
-    let description: String
-    let active: Bool
+// MARK: - WebSocket Session Delegate
+
+extension Connection: URLSessionWebSocketTaskDelegate {
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        completionHandler(.useCredential, URLCredential(user: "michael", password: "test", persistence: .forSession))
+    }
 }
 
-/// Backend load status.
-struct StatusInfo: Codable {
-    let status: String   // idle | downloading | loading | ready | error
-    var modelId: String?
+// MARK: - Response Types
+
+struct StatusResponse: Codable, Sendable {
+    let status: Status
+    let modelId: String?
     let progress: Double
     let message: String
+    let isBargingIn: Bool?
+    let inCooldown: Bool?
 }
 
-/// Handles the WebSocket voice connection and the HTTP model/status API.
-final class Connection: ObservableObject {
-    @Published var models: [ModelInfo] = []
-    @Published var status: StatusInfo? = nil
-    @Published var selectedModelId: String? = nil
-    @Published var isConnected: Bool = false
-    @Published var isSpeaking: Bool = false   // model audio playing back
-    @Published var isListening: Bool = false  // mic capture active
-    @Published var transcript: [TranscriptLine] = []
-    @Published var error: String? = nil
+struct AudioFrame: Codable, Sendable {
+    let audioText: String
+    let audioSamples: [Float32]
+    let audioCodebooks: [Int]
+}
 
-    private let baseUrl = "http://127.0.0.1:8998"
-    private var ws: URLSessionWebSocketTask?
-    private var receiveTask: Task<Void, Error>?
-    private let sendQueue = DispatchQueue(label: "ws.send", qos: .userInitiated)
-
-    private func decoder() -> JSONDecoder {
-        let d = JSONDecoder()
-        d.keyDecodingStrategy = .convertSnakeToCamelCase
-        return d
-    }
-
-    // MARK: - HTTP API
-
-    func refreshModels() {
-        Task {
-            do {
-                let url = URL(string: "\(baseUrl)/api/models")!
-                let (data, _) = try await URLSession.shared.data(from: url)
-                let list = try decoder().decode([ModelInfo].self, from: data)
-                DispatchQueue.main.async { self.models = list }
-            } catch {
-                DispatchQueue.main.async { self.error = "Cannot reach backend: \(error.localizedDescription)" }
-            }
-        }
-    }
-
-    func refreshStatus() {
-        Task {
-            do {
-                let url = URL(string: "\(baseUrl)/api/status")!
-                let (data, _) = try await URLSession.shared.data(from: url)
-                let s = try decoder().decode(StatusInfo.self, from: data)
-                DispatchQueue.main.async { self.status = s }
-            } catch {}
-        }
-    }
-
-    func loadModel(_ id: String) {
-        selectedModelId = id
-        Task {
-            do {
-                let url = URL(string: "\(baseUrl)/api/load/\(id)")!
-                var req = URLRequest(url: url)
-                req.httpMethod = "POST"
-                _ = try await URLSession.shared.data(for: req)
-            } catch {
-                DispatchQueue.main.async { self.error = "Failed to start load: \(error.localizedDescription)" }
-            }
-        }
-    }
-
-    // MARK: - WebSocket voice connection
-
-    func connect() {
-        guard let url = URL(string: "\(baseUrl)/ws") else { return }
-        isConnected = true
-        receiveTask?.cancel()
-        receiveTask = Task { [weak self] in
-            do {
-                let (task, error) = try await URLSession.shared.webSocket(withURL: url)
-                guard let task, error == nil else { return }
-                self?.ws = task
-                // Wait for handshake byte b"\x00"
-                if let msg = try await task.receive() {
-                    _ = msg
-                }
-                // Receive loop
-                while true {
-                    let msg = try await task.receive()
-                    switch msg {
-                    case .data(let data):
-                        self?.handleData(data)
-                    case .text(let text):
-                        DispatchQueue.main.async {
-                            self?.appendTranscript(role: .model, text: text)
-                        }
-                    case .close:
-                        break
-                    case .error:
-                        break
-                    }
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self?.isConnected = false
-                    self?.isSpeaking = false
-                    self?.isListening = false
-                    self?.error = "WebSocket error: \(error.localizedDescription)"
-                }
-            }
-        }
-    }
-
-    func disconnect() {
-        isConnected = false
-        isSpeaking = false
-        isListening = false
-        receiveTask?.cancel()
-        sendQueue.async {
-            ws?.cancel()
-        }
-        ws = nil
-    }
-
-    /// Send a captured PCM frame (float32 mono, 1920 samples) to the model.
-    func sendFrame(_ buffer: AVAudioBuffer) {
-        guard let data = buffer.data else { return }
-        let n = Int(buffer.frameCount) * Int(buffer.channels)
-        var payload = Data()
-        payload.append(0x01)  // kind byte: audio
-        payload.append(contentsOf: Array(data[0..<n]))
-        sendQueue.async {
-            ws?.send(.data(payload))
-        }
-    }
-
-    /// Enqueue decoded model PCM for playback.
-    func enqueuePlayback(_ samples: [Float]) {
-        guard let buffer = makeBuffer(samples) else { return }
-        // Dispatch to main so AudioEngine.enqueue is called consistently.
-        DispatchQueue.main.async {
-            self?.audioEngine?.enqueue(buffer)
-        }
-    }
-
-    private var audioEngine: AudioEngine?
-
-    /// Called by the app to wire up the audio engine.
-    func attachAudioEngine(_ engine: AudioEngine) {
-        audioEngine = engine
-    }
-
-    // MARK: - Helpers
-
-    private func handleData(_ data: Data) {
-        guard let first = data.first, first == 0x01 else { return }
-        let body = data.subdata(data.index(data.startIndex, offsetBy: 1)..<data.endIndex)
-        var samples = [Float]()
-        samples.reserveCapacity(body.count / 4)
-        // Decode float32 little-endian (native on Apple).
-        for i in stride(from: 0, to: body.count - 3, by: 4) {
-            let b = body[i..<i + 4]
-            var f = Float(0)
-            withUnsafeBytes(of: b) { raw in
-                _ = raw.withMemoryRebound(to: Float.self, capacity: 1) { ptr in
-                    f = ptr[0]
-                }
-            }
-            samples.append(f)
-        }
-        if samples.isEmpty { return }
-        DispatchQueue.main.async {
-            self?.isSpeaking = true
-            self?.enqueuePlayback(samples)
-        }
-    }
-
-    private func makeBuffer(_ samples: [Float]) -> AVAudioBuffer? {
-        guard let format = AVAudioFormat(sampleRate: 24000, channels: 1) else { return nil }
-        guard let buffer = AVAudioBuffer(allocateFrames: Int(samples.count), format: format) else { return nil }
-        samples.withUnsafeBufferPointer { ptr in
-            buffer.data!.update(from: ptr.baseAddress!, count: samples.count)
-        }
-        return buffer
-    }
-
-    private func appendTranscript(role: TranscriptLine.Role, text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        // Merge consecutive lines from the same role.
-        if let last = transcript.last, last.role == role {
-            transcript[transcript.count - 1] = TranscriptLine(role: role, text: last.text + " " + trimmed)
-        } else {
-            transcript.append(TranscriptLine(role: role, text: trimmed))
-        }
-    }
-
-    func clearTranscript() {
-        transcript.removeAll()
-    }
+struct ModelResponse: Codable, Sendable {
+    let hfId: String
+    let name: String
+    let size: Int64
 }

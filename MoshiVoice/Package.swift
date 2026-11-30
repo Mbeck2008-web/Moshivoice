@@ -1,15 +1,23 @@
-// swift-tools-version:5.9
-import Foundation
+// swift-tools-version: 6.3
 import PackageDescription
 
 let package = Package(
     name: "MoshiVoice",
-    platforms: [.macOS(.available(macOSVersion: "13.0", minimum: .v13))],
-    dependencies: [],
+    platforms: [
+        .macOS(.v13)
+    ],
+    products: [
+        .executable(name: "MoshiVoice", targets: ["MoshiVoiceApp"])
+    ],
     targets: [
         .executableTarget(
             name: "MoshiVoiceApp",
-            sources: ["Sources/MoshiVoiceApp"]
+            path: "Sources/MoshiVoiceApp",
+            exclude: ["main.swift"]  // Exclude to avoid conflicts
+        ),
+        .executableTarget(
+            name: "MoshiVoiceAppRunner",
+            path: "Sources/MoshiVoiceAppRunner"
         )
     ]
 )

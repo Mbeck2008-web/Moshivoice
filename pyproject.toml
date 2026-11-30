@@ -1,0 +1,84 @@
+# MoshiVoice Project Configuration
+# Full-duplex voice assistant with Moshi (kyutai-labs/moshi)
+
+[project]
+name = "MoshiVoice"
+version = "0.1.0"
+description = "Local full-duplex voice assistant using Kyutai Moshi"
+authors = ["Mikhail Beck"]
+license = "MIT"
+python = ">=3.10"
+
+[dependencies]
+# Core ML dependencies
+moshi-mlx = ">=0.1.0"
+
+# Audio processing
+sounddevice = ">=0.5.0"
+numpy = ">=1.26.0"
+
+# Web framework
+fastapi = ">=0.115.0"
+uvicorn = ">=0.32.0"
+
+# Hugging Face
+huggingface-hub = ">=0.26.0"
+
+[build]
+# PyInstaller settings
+onefile = true
+windowed = true
+name = "MoshiVoice"
+
+# Python path for bundling
+python_path = "python3"  # Use the appropriate Python path for your system
+
+# Bundle data files
+bundle_data = [
+    "models",  # Will be copied from ~/.cache/huggingface/hub
+]
+
+# MLX native libraries (bundled separately in .app/Contents/Frameworks)
+mlx_libraries = [
+    "mlx",
+    "mlx_metal",
+    "mlx_lm",
+    "mlx_vision",
+]
+
+[build.mlx]
+# MLX specific bundling
+collect_all = true
+frameworks = ["mlx", "mlx_metal"]
+include_extensions = [".metallib", ".dylib"]
+
+# Exclude heavy packages that are not needed
+exclude_packages = [
+    "torch",
+    "transformers",
+    "safetensors",
+    "sentencepiece",
+]
+
+[build.mac]
+# macOS specific settings
+info_plist = { NSMicrophoneUsageDescription = "MoshiVoice requires microphone access to capture your voice for the voice assistant.", LSUIElement = true, NSHighResolutionCapable = true }
+
+# Bundle identifier
+bundle_identifier = "com.moshivoice.app"
+
+# Short version string
+short_version = "0.1.0"
+
+[build.dmg]
+# DMG creation settings
+volume_name = "MoshiVoice"
+window_pos = { x = 200, y = 150 }
+window_size = { width = 600, height = 400 }
+contents = [
+    { x = 150, y = 200, path = "./MoshiVoice.app" },
+    { x = 400, y = 200, path = "/Applications" },
+]
+
+# Application category in Finder
+app_category = "System Utility"
